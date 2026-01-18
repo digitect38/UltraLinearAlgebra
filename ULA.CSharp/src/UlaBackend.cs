@@ -29,3 +29,22 @@ public enum SolveMethod
     /// <summary>Cholesky decomposition - faster but less stable</summary>
     Cholesky = 1,
 }
+
+/// <summary>
+/// Pseudo-inverse computation method
+/// </summary>
+public enum PinvMethod
+{
+    /// <summary>
+    /// Standard SVD-based pseudo-inverse (Moore-Penrose).
+    /// A⁺ = V Σ⁺ Uᵀ
+    /// </summary>
+    SVD = 0,
+
+    /// <summary>
+    /// Tikhonov regularization (Ridge regression, default).
+    /// A_λ⁺ = (AᵀA + λI)⁻¹ Aᵀ
+    /// Better for noisy data (EPD, sensors, etc.)
+    /// </summary>
+    Tikhonov = 1,
+}

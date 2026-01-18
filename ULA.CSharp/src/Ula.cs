@@ -47,6 +47,43 @@ public static class Ula
         }
     }
 
+    // ========== Pseudo-Inverse Method Settings ==========
+
+    /// <summary>
+    /// Set the pseudo-inverse computation method.
+    /// Default is Tikhonov regularization (better for noisy data like EPD).
+    /// </summary>
+    /// <param name="method">SVD (0) or Tikhonov (1)</param>
+    public static void SetPinvMethod(PinvMethod method)
+    {
+        int result = NativeLib.ula_set_pinv_method((int)method);
+        if (result != 0)
+            throw new ArgumentException("Invalid pseudo-inverse method");
+    }
+
+    /// <summary>Get the current pseudo-inverse method</summary>
+    public static PinvMethod CurrentPinvMethod =>
+        (PinvMethod)NativeLib.ula_get_pinv_method();
+
+    /// <summary>
+    /// Set the Tikhonov regularization parameter (λ).
+    /// Larger values = more regularization = more noise suppression.
+    /// Default: 0.01
+    /// </summary>
+    /// <param name="lambda">Regularization parameter (must be > 0)</param>
+    public static void SetTikhonovLambda(double lambda)
+    {
+        if (lambda <= 0)
+            throw new ArgumentException("Lambda must be positive");
+        int result = NativeLib.ula_set_tikhonov_lambda(lambda);
+        if (result != 0)
+            throw new ArgumentException("Failed to set Tikhonov lambda");
+    }
+
+    /// <summary>Get the current Tikhonov regularization parameter</summary>
+    public static double TikhonovLambda =>
+        NativeLib.ula_get_tikhonov_lambda();
+
     /// <summary>
     /// Matrix multiplication: C = A * B
     /// Uses the globally initialized backend.
@@ -373,6 +410,104 @@ public static class Ula
                 throw new UlaException("Matrix is singular");
             if (result != 0)
                 throw new UlaException($"LeastSquares failed with error code {result}");
+
+            return x;
+        }
+        finally
+        {
+            aHandle.Free();
+            bHandle.Free();
+            xHandle.Free();
+        }
+    }
+
+    // ========== Tikhonov Regularization (Explicit Lambda) ==========
+
+    /// <summary>
+    /// Compute Tikhonov-regularized pseudo-inverse with explicit lambda.
+    /// A_λ^+ = (A^T A + λI)^(-1) A^T
+    /// Use this for noisy data (EPD, sensors, etc.) where standard pinv amplifies noise.
+    /// </summary>
+    /// <param name="a">Input matrix (m x n)</param>
+    /// <param name="lambda">Regularization parameter (λ > 0). Larger = more regularization.</param>
+    /// <returns>Regularized pseudo-inverse matrix (n x m)</returns>
+    public static double[,] PseudoInverseTikhonov(double[,] a, double lambda)
+    {
+        if (lambda <= 0)
+            throw new ArgumentException("Lambda must be positive");
+
+        int m = a.GetLength(0);
+        int n = a.GetLength(1);
+
+        var aFlat = MatrixHelper.ToColumnMajor(a);
+        var resultFlat = new double[n * m];
+
+        var aHandle = GCHandle.Alloc(aFlat, GCHandleType.Pinned);
+        var resultHandle = GCHandle.Alloc(resultFlat, GCHandleType.Pinned);
+
+        try
+        {
+            int result = NativeLib.ula_pinv_tikhonov(
+                aHandle.AddrOfPinnedObject(),
+                (nuint)m, (nuint)n,
+                lambda,
+                resultHandle.AddrOfPinnedObject());
+
+            if (result != 0)
+                throw new UlaException($"PseudoInverseTikhonov failed with error code {result}");
+
+            var pinv = new double[n, m];
+            for (int i = 0; i < n; i++)
+                for (int j = 0; j < m; j++)
+                    pinv[i, j] = resultFlat[i + j * n];
+
+            return pinv;
+        }
+        finally
+        {
+            aHandle.Free();
+            resultHandle.Free();
+        }
+    }
+
+    /// <summary>
+    /// Solve Tikhonov-regularized least squares: min ||Ax - b||^2 + λ||x||^2
+    /// Equivalent to: x = (A^T A + λI)^(-1) A^T b
+    /// Use this for noisy overdetermined systems.
+    /// </summary>
+    /// <param name="a">Design matrix (m x n)</param>
+    /// <param name="b">Target vector (m)</param>
+    /// <param name="lambda">Regularization parameter (λ > 0)</param>
+    /// <returns>Solution vector (n)</returns>
+    public static double[] LeastSquaresTikhonov(double[,] a, double[] b, double lambda)
+    {
+        if (lambda <= 0)
+            throw new ArgumentException("Lambda must be positive");
+
+        int m = a.GetLength(0);
+        int n = a.GetLength(1);
+
+        if (b.Length != m)
+            throw new ArgumentException("Vector b must have length m");
+
+        var aFlat = MatrixHelper.ToColumnMajor(a);
+        var x = new double[n];
+
+        var aHandle = GCHandle.Alloc(aFlat, GCHandleType.Pinned);
+        var bHandle = GCHandle.Alloc(b, GCHandleType.Pinned);
+        var xHandle = GCHandle.Alloc(x, GCHandleType.Pinned);
+
+        try
+        {
+            int result = NativeLib.ula_lstsq_tikhonov(
+                aHandle.AddrOfPinnedObject(),
+                bHandle.AddrOfPinnedObject(),
+                (nuint)m, (nuint)n,
+                lambda,
+                xHandle.AddrOfPinnedObject());
+
+            if (result != 0)
+                throw new UlaException($"LeastSquaresTikhonov failed with error code {result}");
 
             return x;
         }

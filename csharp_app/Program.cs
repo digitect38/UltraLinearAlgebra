@@ -80,9 +80,9 @@ class Program
             (10000, 50),
             (100000, 10),
             (100000, 50),
-            (100000, 100),
+            (100000, 100),/*
             (1000000, 10),
-            (1000000, 50),
+            (1000000, 50),*/
         };
 
         foreach (var (n, p) in configs)
@@ -94,7 +94,7 @@ class Program
         Console.WriteLine("\nSimple Linear Regression Benchmark (single predictor)");
         Console.WriteLine("=".PadRight(80, '='));
 
-        var simpleSizes = new[] { 10000, 100000, 1000000, 10000000 };
+        var simpleSizes = new[] { 10000, 100000, 1000000};//, 10000000 };
         foreach (var n in simpleSizes)
         {
             RunSimpleLinearRegressionBenchmark(n);

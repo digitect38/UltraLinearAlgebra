@@ -33,6 +33,28 @@ pub use error::{available_backends, Backend, UlaError};
 /// Values: 0=Auto, 1=Faer, 2=MKL, 3=CUDA
 static GLOBAL_BACKEND: AtomicI32 = AtomicI32::new(1); // Default to Faer
 
+/// Global pseudo-inverse method (atomic for thread-safe access)
+/// Values: 0=SVD, 1=Tikhonov
+static GLOBAL_PINV_METHOD: AtomicI32 = AtomicI32::new(1); // Default to Tikhonov
+
+/// Global Tikhonov regularization parameter (λ)
+/// Uses AtomicU64 to store f64 bits
+static GLOBAL_TIKHONOV_LAMBDA: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x3F847AE147AE147B); // 0.01 as f64 bits
+
+/// Get the current pinv method
+fn get_pinv_method() -> PinvMethod {
+    match GLOBAL_PINV_METHOD.load(Ordering::Relaxed) {
+        0 => PinvMethod::SVD,
+        _ => PinvMethod::Tikhonov,
+    }
+}
+
+/// Get the current Tikhonov lambda
+fn get_tikhonov_lambda() -> f64 {
+    f64::from_bits(GLOBAL_TIKHONOV_LAMBDA.load(Ordering::Relaxed))
+}
+
 /// Get a dispatcher for the currently selected backend
 fn get_dispatcher() -> Result<BackendDispatcher, UlaError> {
     let backend_id = GLOBAL_BACKEND.load(Ordering::Relaxed);
@@ -55,6 +77,25 @@ pub enum SolveMethod {
     /// Cholesky decomposition - faster but less stable
     /// Condition number = κ(X)², use only for well-conditioned problems
     Cholesky = 1,
+}
+
+/// Pseudo-inverse computation method
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinvMethod {
+    /// Standard SVD-based pseudo-inverse (Moore-Penrose)
+    /// A⁺ = V Σ⁺ Uᵀ
+    SVD = 0,
+    /// Tikhonov regularization (Ridge regression, default)
+    /// A_λ⁺ = (AᵀA + λI)⁻¹ Aᵀ
+    /// Better for noisy data (EPD, sensors, etc.)
+    Tikhonov = 1,
+}
+
+impl Default for PinvMethod {
+    fn default() -> Self {
+        PinvMethod::Tikhonov // Tikhonov is default for noisy data
+    }
 }
 
 #[repr(C)]
@@ -432,14 +473,18 @@ pub fn random_matrix(rows: usize, cols: usize, seed: u64) -> Mat<f64> {
 // Pseudo Inverse (Moore-Penrose Inverse)
 // ============================================================================
 
-/// Compute the Moore-Penrose pseudo-inverse of a matrix using SVD
+/// Compute the Moore-Penrose pseudo-inverse of a matrix using SVD (OPTIMIZED)
 /// A⁺ = V Σ⁺ Uᵀ
+///
+/// Uses faer's optimized BLAS routines for maximum performance.
 pub fn pinv(a: &Mat<f64>, tolerance: Option<f64>) -> Mat<f64> {
+    use faer::Parallelism;
+
     let m = a.nrows();
     let n = a.ncols();
     let k = m.min(n);
 
-    // Compute SVD: A = U Σ Vᵀ
+    // Compute SVD: A = U Σ Vᵀ (using faer's optimized SVD)
     let svd = a.svd();
     let u = svd.u();
     let s = svd.s_diagonal();
@@ -452,32 +497,27 @@ pub fn pinv(a: &Mat<f64>, tolerance: Option<f64>) -> Mat<f64> {
         eps * (m.max(n) as f64) * max_sv
     });
 
-    // Compute Σ⁺ (pseudoinverse of singular values)
-    let mut s_pinv = vec![0.0; k];
-    for i in 0..k {
-        if s[i].abs() > tol {
-            s_pinv[i] = 1.0 / s[i];
-        }
-    }
-
-    // Compute A⁺ = V Σ⁺ Uᵀ
+    // Compute V × Σ⁺ (scale columns of V by pseudoinverse of singular values)
+    // This is element-wise: (V × Σ⁺)[i,j] = V[i,j] * s_pinv[j]
     let mut v_s_pinv = Mat::zeros(n, k);
-    for i in 0..n {
-        for j in 0..k {
-            v_s_pinv[(i, j)] = v[(i, j)] * s_pinv[j];
+    for j in 0..k {
+        let scale = if s[j].abs() > tol { 1.0 / s[j] } else { 0.0 };
+        for i in 0..n {
+            v_s_pinv[(i, j)] = v[(i, j)] * scale;
         }
     }
 
+    // Compute A⁺ = (V × Σ⁺) × Uᵀ using optimized BLAS matmul
+    // Result is n×m: (n×k) × (k×m) where Uᵀ is (k×m)
     let mut result = Mat::zeros(n, m);
-    for i in 0..n {
-        for j in 0..m {
-            let mut sum = 0.0;
-            for l in 0..k {
-                sum += v_s_pinv[(i, l)] * u[(j, l)];
-            }
-            result[(i, j)] = sum;
-        }
-    }
+    faer::linalg::matmul::matmul(
+        result.as_mut(),
+        v_s_pinv.as_ref(),
+        u.transpose(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
 
     result
 }
@@ -485,6 +525,183 @@ pub fn pinv(a: &Mat<f64>, tolerance: Option<f64>) -> Mat<f64> {
 /// Compute pseudo-inverse with default tolerance
 pub fn pinv_default(a: &Mat<f64>) -> Mat<f64> {
     pinv(a, None)
+}
+
+// ============================================================================
+// Tikhonov Regularization (Ridge Regression Pseudo-Inverse)
+// ============================================================================
+
+/// Compute Tikhonov-regularized pseudo-inverse (OPTIMIZED version)
+/// A_λ^+ = (A^T A + λI)^(-1) A^T
+///
+/// This is useful for noisy data (e.g., EPD) where standard pseudo-inverse
+/// may amplify noise. The regularization parameter λ controls the trade-off
+/// between fitting the data and keeping the solution norm small.
+///
+/// Uses faer's optimized BLAS routines for maximum performance.
+///
+/// # Arguments
+/// * `a` - Input matrix (m x n)
+/// * `lambda` - Regularization parameter (λ > 0). Larger values = more regularization
+///
+/// # Returns
+/// Regularized pseudo-inverse matrix (n x m)
+pub fn pinv_tikhonov(a: &Mat<f64>, lambda: f64) -> Result<Mat<f64>, &'static str> {
+    use faer::linalg::cholesky::llt::compute::cholesky_in_place_req;
+    use faer::linalg::cholesky::llt::compute::cholesky_in_place;
+    use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+    use faer::linalg::triangular_solve::solve_upper_triangular_in_place;
+    use faer::Parallelism;
+    use faer::Side;
+
+    if lambda <= 0.0 {
+        return Err("Lambda must be positive for Tikhonov regularization");
+    }
+
+    let m = a.nrows();
+    let n = a.ncols();
+
+    // Compute A^T A using optimized matrix multiplication
+    // ata = A^T * A (n x n symmetric matrix)
+    let mut ata = Mat::zeros(n, n);
+    faer::linalg::matmul::matmul(
+        ata.as_mut(),
+        a.transpose(),
+        a.as_ref(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    // Add λI to make (A^T A + λI)
+    for i in 0..n {
+        ata[(i, i)] += lambda;
+    }
+
+    // Cholesky decomposition using faer's optimized routine
+    // ata = L * L^T (in-place, lower triangular stored in lower part)
+    let parallelism = Parallelism::Rayon(0);
+    let mut mem = faer::dyn_stack::GlobalPodBuffer::new(
+        cholesky_in_place_req::<f64>(n, parallelism, Default::default()).unwrap()
+    );
+    let stack = faer::dyn_stack::PodStack::new(&mut mem);
+
+    let result = cholesky_in_place(
+        ata.as_mut(),
+        Default::default(),
+        parallelism,
+        stack,
+        Default::default(),
+    );
+
+    if result.is_err() {
+        return Err("Cholesky decomposition failed");
+    }
+
+    // Compute A^T (n x m) using optimized transpose
+    let at = a.transpose().to_owned();
+
+    // Solve (A^T A + λI) * X = A^T using Cholesky factorization
+    // L is stored in lower triangular part of ata
+    // First solve L * Y = A^T, then solve L^T * X = Y
+
+    let mut result_mat = at.clone();
+
+    // Solve L * Y = A^T (forward substitution)
+    solve_lower_triangular_in_place(
+        ata.as_ref(),
+        result_mat.as_mut(),
+        parallelism,
+    );
+
+    // Solve L^T * X = Y (backward substitution)
+    solve_upper_triangular_in_place(
+        ata.transpose(),
+        result_mat.as_mut(),
+        parallelism,
+    );
+
+    Ok(result_mat)
+}
+
+/// Solve Tikhonov-regularized least squares (OPTIMIZED): min ||Ax - b||^2 + λ||x||^2
+/// Directly solves (A^T A + λI) x = A^T b without computing full pseudo-inverse
+pub fn lstsq_tikhonov(a: &Mat<f64>, b: &Mat<f64>, lambda: f64) -> Result<Mat<f64>, &'static str> {
+    use faer::linalg::cholesky::llt::compute::cholesky_in_place_req;
+    use faer::linalg::cholesky::llt::compute::cholesky_in_place;
+    use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
+    use faer::linalg::triangular_solve::solve_upper_triangular_in_place;
+    use faer::Parallelism;
+
+    if lambda <= 0.0 {
+        return Err("Lambda must be positive for Tikhonov regularization");
+    }
+
+    let m = a.nrows();
+    let n = a.ncols();
+
+    // Compute A^T A using optimized matrix multiplication
+    let mut ata = Mat::zeros(n, n);
+    let parallelism = Parallelism::Rayon(0);
+    faer::linalg::matmul::matmul(
+        ata.as_mut(),
+        a.transpose(),
+        a.as_ref(),
+        None,
+        1.0,
+        parallelism,
+    );
+
+    // Add λI
+    for i in 0..n {
+        ata[(i, i)] += lambda;
+    }
+
+    // Compute A^T b using optimized matrix multiplication
+    let mut atb = Mat::zeros(n, 1);
+    faer::linalg::matmul::matmul(
+        atb.as_mut(),
+        a.transpose(),
+        b.as_ref(),
+        None,
+        1.0,
+        parallelism,
+    );
+
+    // Cholesky decomposition
+    let mut mem = faer::dyn_stack::GlobalPodBuffer::new(
+        cholesky_in_place_req::<f64>(n, parallelism, Default::default()).unwrap()
+    );
+    let stack = faer::dyn_stack::PodStack::new(&mut mem);
+
+    let result = cholesky_in_place(
+        ata.as_mut(),
+        Default::default(),
+        parallelism,
+        stack,
+        Default::default(),
+    );
+
+    if result.is_err() {
+        return Err("Cholesky decomposition failed");
+    }
+
+    // Solve L * y = A^T b
+    let mut x = atb;
+    solve_lower_triangular_in_place(
+        ata.as_ref(),
+        x.as_mut(),
+        parallelism,
+    );
+
+    // Solve L^T * x = y
+    solve_upper_triangular_in_place(
+        ata.transpose(),
+        x.as_mut(),
+        parallelism,
+    );
+
+    Ok(x)
 }
 
 /// Solve least squares problem using pseudo-inverse
@@ -806,6 +1023,44 @@ pub extern "C" fn ula_get_available_backends() -> u32 {
     available_backends()
 }
 
+/// Set the pseudo-inverse method
+/// method: 0=SVD, 1=Tikhonov (default)
+/// Returns: 0=success, -1=invalid method
+#[no_mangle]
+pub extern "C" fn ula_set_pinv_method(method: i32) -> i32 {
+    if method < 0 || method > 1 {
+        return -1;
+    }
+    GLOBAL_PINV_METHOD.store(method, Ordering::Relaxed);
+    0
+}
+
+/// Get the current pseudo-inverse method
+/// Returns: 0=SVD, 1=Tikhonov
+#[no_mangle]
+pub extern "C" fn ula_get_pinv_method() -> i32 {
+    GLOBAL_PINV_METHOD.load(Ordering::Relaxed)
+}
+
+/// Set the Tikhonov regularization parameter (λ)
+/// lambda: regularization strength (must be > 0)
+/// Returns: 0=success, -1=invalid lambda
+#[no_mangle]
+pub extern "C" fn ula_set_tikhonov_lambda(lambda: f64) -> i32 {
+    if lambda <= 0.0 {
+        return -1;
+    }
+    GLOBAL_TIKHONOV_LAMBDA.store(lambda.to_bits(), Ordering::Relaxed);
+    0
+}
+
+/// Get the current Tikhonov regularization parameter
+/// Returns: current lambda value
+#[no_mangle]
+pub extern "C" fn ula_get_tikhonov_lambda() -> f64 {
+    get_tikhonov_lambda()
+}
+
 /// Matrix multiplication using global backend
 /// C = A * B
 #[no_mangle]
@@ -1002,7 +1257,10 @@ pub extern "C" fn ula_solve_cholesky(
     }
 }
 
-/// Pseudo-inverse using global backend (via SVD)
+/// Pseudo-inverse using global settings
+/// Uses either SVD or Tikhonov method based on ula_set_pinv_method()
+/// For Tikhonov, uses lambda from ula_set_tikhonov_lambda() (default: 0.01)
+/// The tolerance parameter is only used for SVD method
 #[no_mangle]
 pub extern "C" fn ula_pinv_unified(
     a_data: *const f64,
@@ -1015,52 +1273,137 @@ pub extern "C" fn ula_pinv_unified(
         return -1;
     }
 
-    let dispatcher = match get_dispatcher() {
-        Ok(d) => d,
-        Err(_) => return -2,
-    };
+    let method = get_pinv_method();
+
+    match method {
+        PinvMethod::Tikhonov => {
+            // Use Tikhonov regularization (default)
+            let lambda = get_tikhonov_lambda();
+            ula_pinv_tikhonov(a_data, m, n, lambda, result)
+        }
+        PinvMethod::SVD => {
+            // Use SVD-based pseudo-inverse
+            let dispatcher = match get_dispatcher() {
+                Ok(d) => d,
+                Err(_) => return -2,
+            };
+
+            let a_slice = unsafe { std::slice::from_raw_parts(a_data, m * n) };
+
+            // Get SVD: A = U * S * Vt
+            let (u, s, vt) = match dispatcher.svd(m, n, a_slice) {
+                Ok(result) => result,
+                Err(_) => return -3,
+            };
+
+            let k = m.min(n);
+
+            // Compute tolerance
+            let max_sv = s.iter().cloned().fold(0.0_f64, f64::max);
+            let tol = if tolerance > 0.0 {
+                tolerance
+            } else {
+                f64::EPSILON * (m.max(n) as f64) * max_sv
+            };
+
+            // Compute A+ = V * S+ * U^T
+            // First: V * S+ (where S+ is reciprocal of S for non-zero values)
+            let mut v_s_pinv = vec![0.0; n * k];
+            for i in 0..n {
+                for j in 0..k {
+                    let s_pinv = if s[j].abs() > tol { 1.0 / s[j] } else { 0.0 };
+                    v_s_pinv[i + j * n] = vt[j + i * k] * s_pinv; // Vt transposed = V
+                }
+            }
+
+            // Then: (V * S+) * U^T
+            let out = unsafe { std::slice::from_raw_parts_mut(result, n * m) };
+            for i in 0..n {
+                for j in 0..m {
+                    let mut sum = 0.0;
+                    for l in 0..k {
+                        sum += v_s_pinv[i + l * n] * u[j + l * m];
+                    }
+                    out[i + j * n] = sum;
+                }
+            }
+
+            0
+        }
+    }
+}
+
+/// Tikhonov-regularized pseudo-inverse (Ridge regression)
+/// A_λ^+ = (A^T A + λI)^(-1) A^T
+/// Useful for noisy data (EPD, etc.) where standard pinv amplifies noise
+#[no_mangle]
+pub extern "C" fn ula_pinv_tikhonov(
+    a_data: *const f64,
+    m: usize,
+    n: usize,
+    lambda: f64,
+    result: *mut f64,
+) -> i32 {
+    if a_data.is_null() || result.is_null() {
+        return -1;
+    }
+
+    if lambda <= 0.0 {
+        return -4; // Invalid lambda
+    }
 
     let a_slice = unsafe { std::slice::from_raw_parts(a_data, m * n) };
+    let a = Mat::from_fn(m, n, |i, j| a_slice[i + j * m]);
 
-    // Get SVD: A = U * S * Vt
-    let (u, s, vt) = match dispatcher.svd(m, n, a_slice) {
-        Ok(result) => result,
-        Err(_) => return -3,
-    };
-
-    let k = m.min(n);
-
-    // Compute tolerance
-    let max_sv = s.iter().cloned().fold(0.0_f64, f64::max);
-    let tol = if tolerance > 0.0 {
-        tolerance
-    } else {
-        f64::EPSILON * (m.max(n) as f64) * max_sv
-    };
-
-    // Compute A+ = V * S+ * U^T
-    // First: V * S+ (where S+ is reciprocal of S for non-zero values)
-    let mut v_s_pinv = vec![0.0; n * k];
-    for i in 0..n {
-        for j in 0..k {
-            let s_pinv = if s[j].abs() > tol { 1.0 / s[j] } else { 0.0 };
-            v_s_pinv[i + j * n] = vt[j + i * k] * s_pinv; // Vt transposed = V
-        }
-    }
-
-    // Then: (V * S+) * U^T
-    let out = unsafe { std::slice::from_raw_parts_mut(result, n * m) };
-    for i in 0..n {
-        for j in 0..m {
-            let mut sum = 0.0;
-            for l in 0..k {
-                sum += v_s_pinv[i + l * n] * u[j + l * m];
+    match pinv_tikhonov(&a, lambda) {
+        Ok(pinv_mat) => {
+            let out = unsafe { std::slice::from_raw_parts_mut(result, n * m) };
+            for i in 0..n {
+                for j in 0..m {
+                    out[i + j * n] = pinv_mat[(i, j)];
+                }
             }
-            out[i + j * n] = sum;
+            0
         }
+        Err(_) => -3,
+    }
+}
+
+/// Tikhonov-regularized least squares
+/// Solve min ||Ax - b||^2 + λ||x||^2
+#[no_mangle]
+pub extern "C" fn ula_lstsq_tikhonov(
+    a_data: *const f64,
+    b_data: *const f64,
+    m: usize,
+    n: usize,
+    lambda: f64,
+    x_result: *mut f64,
+) -> i32 {
+    if a_data.is_null() || b_data.is_null() || x_result.is_null() {
+        return -1;
     }
 
-    0
+    if lambda <= 0.0 {
+        return -4; // Invalid lambda
+    }
+
+    let a_slice = unsafe { std::slice::from_raw_parts(a_data, m * n) };
+    let a = Mat::from_fn(m, n, |i, j| a_slice[i + j * m]);
+
+    let b_slice = unsafe { std::slice::from_raw_parts(b_data, m) };
+    let b = Mat::from_fn(m, 1, |i, _| b_slice[i]);
+
+    match lstsq_tikhonov(&a, &b, lambda) {
+        Ok(x) => {
+            let out = unsafe { std::slice::from_raw_parts_mut(x_result, n) };
+            for i in 0..n {
+                out[i] = x[(i, 0)];
+            }
+            0
+        }
+        Err(_) => -3,
+    }
 }
 
 /// Least squares using global backend

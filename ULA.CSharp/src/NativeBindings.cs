@@ -84,6 +84,28 @@ internal static class NativeLib
     public static extern int ula_lstsq_unified(
         IntPtr aData, IntPtr bData, nuint m, nuint n, IntPtr xResult);
 
+    // ========== Tikhonov Regularization / Pseudo-Inverse Settings ==========
+
+    [DllImport(LibName)]
+    public static extern int ula_set_pinv_method(int method);
+
+    [DllImport(LibName)]
+    public static extern int ula_get_pinv_method();
+
+    [DllImport(LibName)]
+    public static extern int ula_set_tikhonov_lambda(double lambda);
+
+    [DllImport(LibName)]
+    public static extern double ula_get_tikhonov_lambda();
+
+    [DllImport(LibName)]
+    public static extern int ula_pinv_tikhonov(
+        IntPtr aData, nuint m, nuint n, double lambda, IntPtr result);
+
+    [DllImport(LibName)]
+    public static extern int ula_lstsq_tikhonov(
+        IntPtr aData, IntPtr bData, nuint m, nuint n, double lambda, IntPtr xResult);
+
     [DllImport(LibName)]
     public static extern int ula_simple_regression(
         IntPtr xData, IntPtr yData, nuint n,
