@@ -31,6 +31,13 @@ class Program
             return;
         }
 
+        // Check for DMD benchmark mode
+        if (args.Length > 0 && args[0] == "--dmd")
+        {
+            DmdBenchmark.Run();
+            return;
+        }
+
         Console.WriteLine("=".PadRight(80, '='));
         Console.WriteLine("ULA Library - Multi-Backend Benchmark");
         Console.WriteLine("(Using installed ULA from Program Files)");

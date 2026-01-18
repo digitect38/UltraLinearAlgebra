@@ -722,6 +722,332 @@ pub fn lstsq(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
 }
 
 // ============================================================================
+// Dynamic Mode Decomposition (DMD)
+// ============================================================================
+
+/// DMD Result structure containing eigenvalues and modes
+pub struct DmdResult {
+    /// Complex eigenvalues (real parts)
+    pub eigenvalues_real: Vec<f64>,
+    /// Complex eigenvalues (imaginary parts)
+    pub eigenvalues_imag: Vec<f64>,
+    /// DMD modes (n x r matrix, column-major)
+    pub modes: Mat<f64>,
+    /// Dynamic matrix A (n x n)
+    pub a_matrix: Mat<f64>,
+}
+
+/// Compute Dynamic Mode Decomposition (OPTIMIZED)
+///
+/// DMD extracts spatiotemporal coherent structures from time-series data.
+/// Given snapshots X = [x₁, x₂, ..., xₘ], finds the best-fit linear operator A
+/// such that xₖ₊₁ ≈ A xₖ, then computes eigendecomposition of A.
+///
+/// Uses Tikhonov regularization for numerical stability with noisy data.
+///
+/// # Arguments
+/// * `snapshots` - Input matrix (n x m) where n = state dimension, m = number of snapshots
+/// * `lambda` - Tikhonov regularization parameter (λ > 0)
+/// * `rank` - Optional truncation rank for reduced-rank DMD (0 = full rank)
+///
+/// # Returns
+/// DmdResult containing eigenvalues, modes, and the dynamic matrix A
+///
+/// # Algorithm
+/// 1. Split: X₁ = [x₁,...,xₘ₋₁], X₂ = [x₂,...,xₘ]
+/// 2. Compute A = X₂ · X₁⁺ using Tikhonov: X₁⁺ = (X₁ᵀX₁ + λI)⁻¹ X₁ᵀ
+/// 3. Eigendecomposition: A = Φ Λ Φ⁻¹
+/// 4. Return eigenvalues Λ and modes Φ
+pub fn dmd(snapshots: &Mat<f64>, lambda: f64, rank: usize) -> Result<DmdResult, &'static str> {
+    use faer::Parallelism;
+    use faer::complex_native::c64;
+
+    let n = snapshots.nrows();  // State dimension
+    let m = snapshots.ncols();  // Number of snapshots
+
+    if m < 2 {
+        return Err("DMD requires at least 2 snapshots");
+    }
+
+    // Split into X1 = [x₁,...,xₘ₋₁] and X2 = [x₂,...,xₘ]
+    let mut x1 = Mat::zeros(n, m - 1);
+    let mut x2 = Mat::zeros(n, m - 1);
+
+    for i in 0..n {
+        for j in 0..(m - 1) {
+            x1[(i, j)] = snapshots[(i, j)];
+            x2[(i, j)] = snapshots[(i, j + 1)];
+        }
+    }
+
+    // Compute A = X2 * X1⁺ using Tikhonov regularization
+    // X1⁺ = (X1ᵀX1 + λI)⁻¹ X1ᵀ
+    let x1_pinv = pinv_tikhonov(&x1, lambda)?;
+
+    // A = X2 * X1⁺ using optimized matmul
+    let mut a_matrix = Mat::zeros(n, n);
+    faer::linalg::matmul::matmul(
+        a_matrix.as_mut(),
+        x2.as_ref(),
+        x1_pinv.as_ref(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    // Determine effective rank
+    let effective_rank = if rank == 0 || rank > n { n } else { rank };
+
+    // Eigendecomposition of A
+    // For general (non-symmetric) matrix, we need complex eigenvalues
+    let eigendecomp = a_matrix.eigendecomposition::<c64>();
+
+    let eigenvalues = eigendecomp.s().column_vector();
+    let eigenvectors = eigendecomp.u();
+
+    // Extract eigenvalues (sorted by magnitude, descending)
+    let mut eigen_indices: Vec<usize> = (0..n).collect();
+    eigen_indices.sort_by(|&i, &j| {
+        let mag_i = eigenvalues[i].re * eigenvalues[i].re + eigenvalues[i].im * eigenvalues[i].im;
+        let mag_j = eigenvalues[j].re * eigenvalues[j].re + eigenvalues[j].im * eigenvalues[j].im;
+        mag_j.partial_cmp(&mag_i).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Extract top 'effective_rank' eigenvalues and modes
+    let mut eigenvalues_real = Vec::with_capacity(effective_rank);
+    let mut eigenvalues_imag = Vec::with_capacity(effective_rank);
+    let mut modes = Mat::zeros(n, effective_rank);
+
+    for (out_col, &idx) in eigen_indices.iter().take(effective_rank).enumerate() {
+        eigenvalues_real.push(eigenvalues[idx].re);
+        eigenvalues_imag.push(eigenvalues[idx].im);
+
+        // Extract real part of eigenvector as mode
+        // (For real eigenvalues, imaginary part is zero)
+        for row in 0..n {
+            modes[(row, out_col)] = eigenvectors[(row, idx)].re;
+        }
+    }
+
+    Ok(DmdResult {
+        eigenvalues_real,
+        eigenvalues_imag,
+        modes,
+        a_matrix,
+    })
+}
+
+/// Compute DMD with SVD-based dimensionality reduction (Exact DMD)
+///
+/// For high-dimensional data (n >> m), uses SVD to project onto lower-dimensional space.
+/// This is more efficient and numerically stable for large state dimensions.
+///
+/// # Algorithm (Exact DMD / Tu et al. 2014)
+/// 1. SVD of X₁ = U Σ Vᵀ (truncated to rank r)
+/// 2. Project: Ã = Uᵣᵀ X₂ Vᵣ Σᵣ⁻¹
+/// 3. Eigendecomposition of Ã: Ã W = W Λ
+/// 4. DMD modes: Φ = X₂ Vᵣ Σᵣ⁻¹ W
+pub fn dmd_svd(snapshots: &Mat<f64>, rank: usize, lambda: f64) -> Result<DmdResult, &'static str> {
+    use faer::Parallelism;
+    use faer::complex_native::c64;
+
+    let n = snapshots.nrows();  // State dimension
+    let m = snapshots.ncols();  // Number of snapshots
+
+    if m < 2 {
+        return Err("DMD requires at least 2 snapshots");
+    }
+
+    // Split into X1 and X2
+    let mut x1 = Mat::zeros(n, m - 1);
+    let mut x2 = Mat::zeros(n, m - 1);
+
+    for i in 0..n {
+        for j in 0..(m - 1) {
+            x1[(i, j)] = snapshots[(i, j)];
+            x2[(i, j)] = snapshots[(i, j + 1)];
+        }
+    }
+
+    // SVD of X1
+    let svd = x1.svd();
+    let u = svd.u();
+    let s = svd.s_diagonal();
+    let v = svd.v();
+
+    // Determine truncation rank
+    let k = m - 1;
+    let r = if rank == 0 || rank > k.min(n) { k.min(n) } else { rank };
+
+    // Truncate to rank r
+    let mut u_r = Mat::zeros(n, r);
+    let mut v_r = Mat::zeros(k, r);
+    let mut s_r_inv = Vec::with_capacity(r);
+
+    for j in 0..r {
+        // Apply Tikhonov regularization to singular value inversion
+        let s_val = s[j];
+        let s_inv = s_val / (s_val * s_val + lambda);
+        s_r_inv.push(s_inv);
+
+        for i in 0..n {
+            u_r[(i, j)] = u[(i, j)];
+        }
+        for i in 0..k {
+            v_r[(i, j)] = v[(i, j)];
+        }
+    }
+
+    // Compute Ã = Uᵣᵀ X₂ Vᵣ Σᵣ⁻¹
+    // Step 1: tmp1 = Uᵣᵀ X₂ (r x k)
+    let mut tmp1 = Mat::zeros(r, k);
+    faer::linalg::matmul::matmul(
+        tmp1.as_mut(),
+        u_r.transpose(),
+        x2.as_ref(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    // Step 2: tmp2 = tmp1 * Vᵣ (r x r)
+    let mut tmp2 = Mat::zeros(r, r);
+    faer::linalg::matmul::matmul(
+        tmp2.as_mut(),
+        tmp1.as_ref(),
+        v_r.as_ref(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    // Step 3: Ã = tmp2 * Σᵣ⁻¹ (scale columns)
+    let mut a_tilde = Mat::zeros(r, r);
+    for i in 0..r {
+        for j in 0..r {
+            a_tilde[(i, j)] = tmp2[(i, j)] * s_r_inv[j];
+        }
+    }
+
+    // Eigendecomposition of Ã
+    let eigendecomp = a_tilde.eigendecomposition::<c64>();
+    let eigenvalues = eigendecomp.s().column_vector();
+    let w = eigendecomp.u();  // Eigenvectors of Ã
+
+    // Compute DMD modes: Φ = X₂ Vᵣ Σᵣ⁻¹ W
+    // Step 1: tmp3 = Vᵣ * diag(Σᵣ⁻¹) (k x r)
+    let mut v_s_inv = Mat::zeros(k, r);
+    for i in 0..k {
+        for j in 0..r {
+            v_s_inv[(i, j)] = v_r[(i, j)] * s_r_inv[j];
+        }
+    }
+
+    // Step 2: tmp4 = X₂ * v_s_inv (n x r)
+    let mut tmp4 = Mat::zeros(n, r);
+    faer::linalg::matmul::matmul(
+        tmp4.as_mut(),
+        x2.as_ref(),
+        v_s_inv.as_ref(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    // Step 3: modes = tmp4 * W (real part) (n x r)
+    // Convert complex W to real for multiplication
+    let mut w_real = Mat::zeros(r, r);
+    for i in 0..r {
+        for j in 0..r {
+            w_real[(i, j)] = w[(i, j)].re;
+        }
+    }
+
+    let mut modes = Mat::zeros(n, r);
+    faer::linalg::matmul::matmul(
+        modes.as_mut(),
+        tmp4.as_ref(),
+        w_real.as_ref(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    // Sort eigenvalues by magnitude (descending)
+    let mut eigen_indices: Vec<usize> = (0..r).collect();
+    eigen_indices.sort_by(|&i, &j| {
+        let mag_i = eigenvalues[i].re * eigenvalues[i].re + eigenvalues[i].im * eigenvalues[i].im;
+        let mag_j = eigenvalues[j].re * eigenvalues[j].re + eigenvalues[j].im * eigenvalues[j].im;
+        mag_j.partial_cmp(&mag_i).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Reorder by magnitude
+    let mut eigenvalues_real = Vec::with_capacity(r);
+    let mut eigenvalues_imag = Vec::with_capacity(r);
+    let mut modes_sorted = Mat::zeros(n, r);
+
+    for (out_col, &idx) in eigen_indices.iter().enumerate() {
+        eigenvalues_real.push(eigenvalues[idx].re);
+        eigenvalues_imag.push(eigenvalues[idx].im);
+
+        for row in 0..n {
+            modes_sorted[(row, out_col)] = modes[(row, idx)];
+        }
+    }
+
+    // Reconstruct full A matrix: A = U_r * Ã * U_rᵀ
+    // tmp5 = U_r * Ã
+    let mut tmp5 = Mat::zeros(n, r);
+    let a_tilde_real: Mat<f64> = {
+        let mut m = Mat::zeros(r, r);
+        for i in 0..r {
+            for j in 0..r {
+                m[(i, j)] = a_tilde[(i, j)];
+            }
+        }
+        m
+    };
+    faer::linalg::matmul::matmul(
+        tmp5.as_mut(),
+        u_r.as_ref(),
+        a_tilde_real.as_ref(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    // A = tmp5 * U_rᵀ
+    let mut a_matrix = Mat::zeros(n, n);
+    faer::linalg::matmul::matmul(
+        a_matrix.as_mut(),
+        tmp5.as_ref(),
+        u_r.transpose(),
+        None,
+        1.0,
+        Parallelism::Rayon(0),
+    );
+
+    Ok(DmdResult {
+        eigenvalues_real,
+        eigenvalues_imag,
+        modes: modes_sorted,
+        a_matrix,
+    })
+}
+
+/// FFI structure for DMD result
+#[repr(C)]
+pub struct DmdResultFFI {
+    pub eigenvalues_real: *mut f64,
+    pub eigenvalues_imag: *mut f64,
+    pub modes: *mut f64,
+    pub a_matrix: *mut f64,
+    pub n_modes: usize,
+    pub n_state: usize,
+    pub error_code: i32,
+}
+
+// ============================================================================
 // BACKWARD COMPATIBLE FFI FUNCTIONS (Using Faer Backend)
 // ============================================================================
 
@@ -1466,6 +1792,241 @@ pub extern "C" fn ula_simple_regression(
 ) -> i32 {
     // Simple regression is pure computation, no matrix ops needed
     ula_simple_linear_regression(x_data, y_data, n, intercept, slope, r_squared)
+}
+
+// ============================================================================
+// DMD FFI FUNCTIONS
+// ============================================================================
+
+/// Compute Dynamic Mode Decomposition
+///
+/// # Arguments
+/// * `snapshots` - Input matrix data (n x m, column-major)
+/// * `n` - State dimension (rows)
+/// * `m` - Number of snapshots (columns)
+/// * `lambda` - Tikhonov regularization parameter
+/// * `rank` - Truncation rank (0 = full rank)
+/// * `result` - Output structure to fill
+///
+/// # Returns
+/// 0 on success, negative error code on failure
+#[no_mangle]
+pub extern "C" fn ula_dmd(
+    snapshots: *const f64,
+    n: usize,
+    m: usize,
+    lambda: f64,
+    rank: usize,
+    result: *mut DmdResultFFI,
+) -> i32 {
+    if snapshots.is_null() || result.is_null() {
+        return -1;
+    }
+
+    if m < 2 {
+        return -2;  // Not enough snapshots
+    }
+
+    // Convert input to faer matrix
+    let data = unsafe { std::slice::from_raw_parts(snapshots, n * m) };
+    let mut snap_mat = Mat::zeros(n, m);
+    for j in 0..m {
+        for i in 0..n {
+            snap_mat[(i, j)] = data[i + j * n];
+        }
+    }
+
+    // Compute DMD
+    let dmd_result = match dmd(&snap_mat, lambda, rank) {
+        Ok(r) => r,
+        Err(_) => return -3,
+    };
+
+    // Allocate and copy results
+    let n_modes = dmd_result.eigenvalues_real.len();
+    let n_state = dmd_result.modes.nrows();
+
+    unsafe {
+        // Allocate arrays
+        let eig_real = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_modes).unwrap()
+        ) as *mut f64;
+        let eig_imag = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_modes).unwrap()
+        ) as *mut f64;
+        let modes_ptr = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_state * n_modes).unwrap()
+        ) as *mut f64;
+        let a_ptr = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_state * n_state).unwrap()
+        ) as *mut f64;
+
+        if eig_real.is_null() || eig_imag.is_null() || modes_ptr.is_null() || a_ptr.is_null() {
+            return -4;  // Allocation failed
+        }
+
+        // Copy eigenvalues
+        for i in 0..n_modes {
+            *eig_real.add(i) = dmd_result.eigenvalues_real[i];
+            *eig_imag.add(i) = dmd_result.eigenvalues_imag[i];
+        }
+
+        // Copy modes (column-major)
+        for j in 0..n_modes {
+            for i in 0..n_state {
+                *modes_ptr.add(i + j * n_state) = dmd_result.modes[(i, j)];
+            }
+        }
+
+        // Copy A matrix (column-major)
+        for j in 0..n_state {
+            for i in 0..n_state {
+                *a_ptr.add(i + j * n_state) = dmd_result.a_matrix[(i, j)];
+            }
+        }
+
+        // Fill result structure
+        (*result).eigenvalues_real = eig_real;
+        (*result).eigenvalues_imag = eig_imag;
+        (*result).modes = modes_ptr;
+        (*result).a_matrix = a_ptr;
+        (*result).n_modes = n_modes;
+        (*result).n_state = n_state;
+        (*result).error_code = 0;
+    }
+
+    0
+}
+
+/// Compute DMD with SVD-based dimensionality reduction (Exact DMD)
+#[no_mangle]
+pub extern "C" fn ula_dmd_svd(
+    snapshots: *const f64,
+    n: usize,
+    m: usize,
+    rank: usize,
+    lambda: f64,
+    result: *mut DmdResultFFI,
+) -> i32 {
+    if snapshots.is_null() || result.is_null() {
+        return -1;
+    }
+
+    if m < 2 {
+        return -2;
+    }
+
+    // Convert input to faer matrix
+    let data = unsafe { std::slice::from_raw_parts(snapshots, n * m) };
+    let mut snap_mat = Mat::zeros(n, m);
+    for j in 0..m {
+        for i in 0..n {
+            snap_mat[(i, j)] = data[i + j * n];
+        }
+    }
+
+    // Compute DMD with SVD
+    let dmd_result = match dmd_svd(&snap_mat, rank, lambda) {
+        Ok(r) => r,
+        Err(_) => return -3,
+    };
+
+    // Allocate and copy results (same as ula_dmd)
+    let n_modes = dmd_result.eigenvalues_real.len();
+    let n_state = dmd_result.modes.nrows();
+
+    unsafe {
+        let eig_real = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_modes).unwrap()
+        ) as *mut f64;
+        let eig_imag = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_modes).unwrap()
+        ) as *mut f64;
+        let modes_ptr = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_state * n_modes).unwrap()
+        ) as *mut f64;
+        let a_ptr = std::alloc::alloc(
+            std::alloc::Layout::array::<f64>(n_state * n_state).unwrap()
+        ) as *mut f64;
+
+        if eig_real.is_null() || eig_imag.is_null() || modes_ptr.is_null() || a_ptr.is_null() {
+            return -4;
+        }
+
+        for i in 0..n_modes {
+            *eig_real.add(i) = dmd_result.eigenvalues_real[i];
+            *eig_imag.add(i) = dmd_result.eigenvalues_imag[i];
+        }
+
+        for j in 0..n_modes {
+            for i in 0..n_state {
+                *modes_ptr.add(i + j * n_state) = dmd_result.modes[(i, j)];
+            }
+        }
+
+        for j in 0..n_state {
+            for i in 0..n_state {
+                *a_ptr.add(i + j * n_state) = dmd_result.a_matrix[(i, j)];
+            }
+        }
+
+        (*result).eigenvalues_real = eig_real;
+        (*result).eigenvalues_imag = eig_imag;
+        (*result).modes = modes_ptr;
+        (*result).a_matrix = a_ptr;
+        (*result).n_modes = n_modes;
+        (*result).n_state = n_state;
+        (*result).error_code = 0;
+    }
+
+    0
+}
+
+/// Free DMD result memory
+#[no_mangle]
+pub extern "C" fn ula_dmd_free(result: *mut DmdResultFFI) {
+    if result.is_null() {
+        return;
+    }
+
+    unsafe {
+        let res = &*result;
+        let n_modes = res.n_modes;
+        let n_state = res.n_state;
+
+        if !res.eigenvalues_real.is_null() {
+            std::alloc::dealloc(
+                res.eigenvalues_real as *mut u8,
+                std::alloc::Layout::array::<f64>(n_modes).unwrap()
+            );
+        }
+        if !res.eigenvalues_imag.is_null() {
+            std::alloc::dealloc(
+                res.eigenvalues_imag as *mut u8,
+                std::alloc::Layout::array::<f64>(n_modes).unwrap()
+            );
+        }
+        if !res.modes.is_null() {
+            std::alloc::dealloc(
+                res.modes as *mut u8,
+                std::alloc::Layout::array::<f64>(n_state * n_modes).unwrap()
+            );
+        }
+        if !res.a_matrix.is_null() {
+            std::alloc::dealloc(
+                res.a_matrix as *mut u8,
+                std::alloc::Layout::array::<f64>(n_state * n_state).unwrap()
+            );
+        }
+
+        // Reset pointers
+        (*result).eigenvalues_real = std::ptr::null_mut();
+        (*result).eigenvalues_imag = std::ptr::null_mut();
+        (*result).modes = std::ptr::null_mut();
+        (*result).a_matrix = std::ptr::null_mut();
+        (*result).n_modes = 0;
+        (*result).n_state = 0;
+    }
 }
 
 // ============================================================================

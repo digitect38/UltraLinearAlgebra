@@ -17,10 +17,12 @@ A comprehensive guide for C# developers using the ULA (Ultra Linear Algebra) lib
 6. [Linear Solvers](#linear-solvers)
 7. [Pseudo-Inverse and Least Squares](#pseudo-inverse-and-least-squares)
 8. [Tikhonov Regularization](#tikhonov-regularization)
-9. [Linear Regression](#linear-regression)
-10. [Performance Tips](#performance-tips)
-11. [Troubleshooting](#troubleshooting)
-12. [Complete API Reference](#complete-api-reference)
+9. [Dynamic Mode Decomposition (DMD)](#dynamic-mode-decomposition-dmd)
+10. [Linear Regression](#linear-regression)
+11. [Performance Tips](#performance-tips)
+12. [Troubleshooting](#troubleshooting)
+13. [Complete API Reference](#complete-api-reference)
+14. [Additional Documentation](#additional-documentation)
 
 ---
 
@@ -531,7 +533,7 @@ void ProcessMatrix(double[,] matrix)
 
 ### Matrix Multiplication (GEMM)
 
-Computes C = A x B:
+Computes $\mathbf{C} = \mathbf{A} \times \mathbf{B}$:
 
 ```csharp
 var a = new double[,] { { 1, 2 }, { 3, 4 } };
@@ -586,7 +588,7 @@ Ula.Gemm(a, b, c);
 
 ### QR Decomposition
 
-Factorizes A = Q x R where Q is orthogonal and R is upper triangular:
+Factorizes $\mathbf{A} = \mathbf{Q} \mathbf{R}$ where $\mathbf{Q}$ is orthogonal and $\mathbf{R}$ is upper triangular:
 
 ```csharp
 var a = new double[,] {
@@ -607,7 +609,7 @@ Console.WriteLine($"R dimensions: {R.GetLength(0)}x{R.GetLength(1)}");
 
 ### Cholesky Decomposition
 
-For symmetric positive definite matrices, factorizes A = L x L^T:
+For symmetric positive definite matrices, factorizes $\mathbf{A} = \mathbf{L} \mathbf{L}^\top$:
 
 ```csharp
 // Symmetric positive definite matrix
@@ -628,7 +630,7 @@ Console.WriteLine($"L[1,1] = {L[1,1]:F4}");  // 2.0
 
 ### SVD Decomposition
 
-Singular Value Decomposition: A = U x S x V^T
+Singular Value Decomposition: $\mathbf{A} = \mathbf{U} \boldsymbol{\Sigma} \mathbf{V}^\top$
 
 ```csharp
 var a = new double[,] {
@@ -671,7 +673,7 @@ double[,] CreateSPD(double[,] a)
 
 ### Solve Using QR
 
-Solves A x x = b using QR decomposition (stable, general-purpose):
+Solves $\mathbf{A}\mathbf{x} = \mathbf{b}$ using QR decomposition (stable, general-purpose):
 
 ```csharp
 var a = new double[,] {
@@ -715,7 +717,7 @@ Console.WriteLine($"x = [{x[0]:F4}, {x[1]:F4}]");
 
 ### Moore-Penrose Pseudo-Inverse
 
-Computes A+ such that A x A+ x A = A:
+Computes $\mathbf{A}^+$ such that $\mathbf{A} \mathbf{A}^+ \mathbf{A} = \mathbf{A}$:
 
 ```csharp
 // Square matrix
@@ -739,7 +741,7 @@ var pinvCustom = Ula.PseudoInverse(a, tolerance: 1e-10);
 
 ### Least Squares
 
-Solves min ||A x x - b||:
+Solves $\min \|\mathbf{A}\mathbf{x} - \mathbf{b}\|_2$:
 
 ```csharp
 // Fit a line: y = intercept + slope * x
@@ -778,14 +780,14 @@ ULA's performance advantage comes from faer's optimized BLAS routines written in
 
 ### Why Use Tikhonov?
 
-The standard pseudo-inverse `A⁺ = V Σ⁺ Uᵀ` can amplify noise when singular values are small. Tikhonov regularization adds a penalty term:
+The standard pseudo-inverse $\mathbf{A}^+ = \mathbf{V} \boldsymbol{\Sigma}^+ \mathbf{U}^\top$ can amplify noise when singular values are small. Tikhonov regularization adds a penalty term:
 
-**A_λ⁺ = (AᵀA + λI)⁻¹ Aᵀ**
+$$\mathbf{A}_\lambda^+ = (\mathbf{A}^\top \mathbf{A} + \lambda \mathbf{I})^{-1} \mathbf{A}^\top$$
 
 Where:
-- **λ** (lambda) is the regularization parameter
-- Larger λ = more regularization = more noise suppression (but may underfit)
-- Smaller λ = less regularization = closer to standard pseudo-inverse
+- $\lambda$ (lambda) is the regularization parameter
+- Larger $\lambda$ = more regularization = more noise suppression (but may underfit)
+- Smaller $\lambda$ = less regularization = closer to standard pseudo-inverse
 
 ### Default Configuration
 
@@ -841,7 +843,7 @@ var pinv1 = Ula.PseudoInverseTikhonov(matrix, lambda: 0.01);
 var pinv2 = Ula.PseudoInverseTikhonov(matrix, lambda: 0.1);
 
 // Least squares with Tikhonov regularization
-// Solves: min ||Ax - b||² + λ||x||²
+// Solves: min ||Ax - b||² + λ||x||² (Ridge regression)
 var x = Ula.LeastSquaresTikhonov(A, b, lambda: 0.05);
 ```
 
@@ -1115,11 +1117,160 @@ var calibrationMatrix = Ula.PseudoInverse(sensorMatrix);
 
 ---
 
+## Dynamic Mode Decomposition (DMD)
+
+DMD is a data-driven method for extracting spatiotemporal coherent structures from time-series data. It's widely used in fluid dynamics, climate science, and sensor data analysis.
+
+> **For detailed application guidelines**, including CMP/EPD-specific conditions (wafer types, slurry types, aging, dilution ratios), lambda selection, and advanced techniques like windowed DMD, see **[DMD_GUIDE.md](DMD_GUIDE.md)**.
+
+### How DMD Works
+
+Given time-series snapshots $\mathbf{X} = [\mathbf{x}_1, \mathbf{x}_2, \ldots, \mathbf{x}_m]$, DMD finds:
+1. **Dynamic operator $\mathbf{A}$**: The best-fit linear operator such that $\mathbf{x}_{k+1} \approx \mathbf{A} \mathbf{x}_k$
+2. **DMD modes**: Spatial patterns (eigenvectors of $\mathbf{A}$)
+3. **Eigenvalues**: Growth rates and frequencies of each mode
+
+$$\mathbf{A} = \mathbf{X}_2 \cdot \mathbf{X}_1^+ \quad \text{where} \quad \mathbf{X}_1 = [\mathbf{x}_1, \ldots, \mathbf{x}_{m-1}], \quad \mathbf{X}_2 = [\mathbf{x}_2, \ldots, \mathbf{x}_m]$$
+
+ULA uses Tikhonov regularization for the pseudo-inverse, making it robust to noisy data.
+
+### Basic Usage
+
+```csharp
+using ULA;
+
+// Time-series data: n spatial points × m time snapshots
+double[,] snapshots = new double[100, 500];  // 100 sensors, 500 time steps
+// ... fill with sensor data ...
+
+// Compute DMD with Tikhonov regularization
+using var dmd = Ula.DMD(snapshots, lambda: 0.01);
+
+// Access results
+Console.WriteLine($"Number of modes: {dmd.NumModes}");
+Console.WriteLine($"State dimension: {dmd.StateDimension}");
+
+// Eigenvalue analysis
+var magnitudes = dmd.EigenvalueMagnitudes;  // |λ|
+var growthRates = dmd.GrowthRates;          // log|λ| (per time step)
+var frequencies = dmd.Frequencies;           // phase/2π (cycles per step)
+
+// Print summary
+dmd.PrintSummary();
+```
+
+### DMD with SVD (Exact DMD)
+
+For high-dimensional data (n >> m), use SVD-based DMD for better efficiency:
+
+```csharp
+// SVD-based DMD with rank truncation
+using var dmd = Ula.DMD_SVD(snapshots, rank: 10, lambda: 0.01);
+
+// Only top 10 modes are computed
+Console.WriteLine($"Computed {dmd.NumModes} modes");
+```
+
+### Interpreting DMD Results
+
+```csharp
+using var dmd = Ula.DMD(snapshots, lambda: 0.01);
+
+// Eigenvalue magnitude |λ| > 1: growing mode
+// Eigenvalue magnitude |λ| < 1: decaying mode
+// Eigenvalue magnitude |λ| ≈ 1: stable mode
+
+var mags = dmd.EigenvalueMagnitudes;
+var rates = dmd.GrowthRates;
+var freqs = dmd.Frequencies;
+
+for (int i = 0; i < Math.Min(5, dmd.NumModes); i++)
+{
+    string stability = mags[i] > 1.01 ? "growing" :
+                       mags[i] < 0.99 ? "decaying" : "stable";
+
+    Console.WriteLine($"Mode {i + 1}: |λ|={mags[i]:F4}, " +
+                      $"rate={rates[i]:F4}, freq={freqs[i]:F4} ({stability})");
+}
+
+// Access the spatial mode patterns
+double[,] modes = dmd.Modes;  // n × numModes matrix
+
+// Access the dynamic matrix A
+double[,] A = dmd.AMatrix;    // n × n matrix
+```
+
+### EPD Sensor Data Analysis with DMD
+
+```csharp
+// Load EPD sensor time-series data
+double[,] epdData = LoadEPDSensorData();  // sensors × time
+
+// Initialize ULA
+Ula.Initialize(UlaBackend.Auto);
+Ula.SetTikhonovLambda(0.05);  // Higher λ for noisy EPD data
+
+// Compute DMD
+using var dmd = Ula.DMD(epdData, lambda: 0.05);
+
+// Identify dominant modes
+Console.WriteLine("Dominant EPD Modes:");
+var mags = dmd.EigenvalueMagnitudes;
+
+for (int i = 0; i < 5; i++)
+{
+    if (mags[i] > 0.9)  // Only significant modes
+    {
+        Console.WriteLine($"  Mode {i + 1}: magnitude={mags[i]:F4}");
+
+        // Extract spatial pattern
+        var pattern = new double[dmd.StateDimension];
+        for (int j = 0; j < dmd.StateDimension; j++)
+            pattern[j] = dmd.Modes[j, i];
+
+        // Use pattern for anomaly detection, etc.
+    }
+}
+```
+
+### Performance Benchmark
+
+DMD performance with optimized faer BLAS routines:
+
+```
+Size           DMD (ms)     DMD_SVD (ms)
+------------------------------------------
+10×50             0.06         0.08
+50×100            1.58         2.03
+100×200           6.76         8.90
+200×500          27.03        36.33
+500×1000        266.97       352.10
+```
+
+### DmdResult Class Reference
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `EigenvaluesReal` | `double[]` | Real parts of eigenvalues $\text{Re}(\lambda_i)$ |
+| `EigenvaluesImag` | `double[]` | Imaginary parts of eigenvalues $\text{Im}(\lambda_i)$ |
+| `Modes` | `double[,]` | DMD modes ($n \times r$ matrix) |
+| `AMatrix` | `double[,]` | Dynamic matrix $\mathbf{A}$ ($n \times n$) |
+| `NumModes` | `int` | Number of modes |
+| `StateDimension` | `int` | State dimension ($n$) |
+| `EigenvalueMagnitudes` | `double[]` | $\|\lambda_i\|$ for each eigenvalue |
+| `EigenvaluePhases` | `double[]` | Phase angles $\theta_i$ (radians) |
+| `GrowthRates` | `double[]` | $\ln\|\lambda_i\|$ per time step |
+| `Frequencies` | `double[]` | $\frac{\theta_i}{2\pi}$ cycles per time step |
+
+**Note**: `DmdResult` implements `IDisposable`. Always use `using` statement to properly release native memory.
+
+---
+
 ## Linear Regression
 
 ### Simple Linear Regression
 
-For single predictor: y = intercept + slope * x
+For single predictor: $y = \beta_0 + \beta_1 x$
 
 ```csharp
 var x = new double[] { 1, 2, 3, 4, 5 };
@@ -1134,7 +1285,7 @@ Console.WriteLine($"R-squared: {r2:F4}");         // 1.0
 
 ### Multiple Linear Regression
 
-For multiple predictors with full statistics:
+For multiple predictors $y = \beta_0 + \beta_1 x_1 + \beta_2 x_2 + \ldots + \beta_p x_p$ with full statistics:
 
 ```csharp
 // y = beta_0 + beta_1*x1 + beta_2*x2
@@ -1449,6 +1600,32 @@ Console.WriteLine($"CUDA available: {Ula.IsAvailable(UlaBackend.Cuda)}");
 | `double[,] PseudoInverseTikhonov(double[,] a, double lambda)` | Tikhonov-regularized pseudo-inverse with explicit λ |
 | `double[] LeastSquaresTikhonov(double[,] a, double[] b, double lambda)` | Tikhonov-regularized least squares with explicit λ |
 | `(double, double, double) SimpleRegression(double[] x, double[] y)` | Simple linear regression (intercept, slope, R^2) |
+| `DmdResult DMD(double[,] snapshots, double lambda, int rank)` | Dynamic Mode Decomposition with Tikhonov regularization |
+| `DmdResult DMD_SVD(double[,] snapshots, int rank, double lambda)` | DMD with SVD-based dimensionality reduction |
+
+### DmdResult Class
+
+#### Properties
+
+| Property | Type | Description |
+|----------|------|-------------|
+| `EigenvaluesReal` | `double[]` | Real parts $\text{Re}(\lambda_i)$ |
+| `EigenvaluesImag` | `double[]` | Imaginary parts $\text{Im}(\lambda_i)$ |
+| `Modes` | `double[,]` | DMD modes ($n \times r$ matrix) |
+| `AMatrix` | `double[,]` | Dynamic matrix $\mathbf{A}$ ($n \times n$) |
+| `NumModes` | `int` | Number of modes |
+| `StateDimension` | `int` | State dimension ($n$) |
+| `EigenvalueMagnitudes` | `double[]` | $\|\lambda_i\|$ for each eigenvalue |
+| `EigenvaluePhases` | `double[]` | Phase angles $\theta_i$ (radians) |
+| `GrowthRates` | `double[]` | $\ln\|\lambda_i\|$ per time step |
+| `Frequencies` | `double[]` | $\frac{\theta_i}{2\pi}$ cycles per time step |
+
+#### Methods
+
+| Method | Description |
+|--------|-------------|
+| `void PrintSummary(int maxModes = 10)` | Print formatted DMD summary |
+| `void Dispose()` | Release native resources |
 
 ### LinearRegression Class
 
@@ -1509,6 +1686,12 @@ Console.WriteLine($"CUDA available: {Ula.IsAvailable(UlaBackend.Cuda)}");
 
 ## Version History
 
+- **v1.3.0**: Dynamic Mode Decomposition (DMD)
+  - Added `DMD()` and `DMD_SVD()` for time-series analysis
+  - Optimized using faer's eigendecomposition and BLAS routines
+  - Integrated Tikhonov regularization for noise robustness
+  - `DmdResult` class with eigenvalue analysis helpers
+
 - **v1.2.0**: Performance optimization
   - Optimized SVD pseudo-inverse using faer's BLAS matmul (24x-125x faster than MathNet)
   - Optimized Tikhonov using faer's Cholesky and triangular solve (50x-337x faster than MathNet)
@@ -1526,6 +1709,23 @@ Console.WriteLine($"CUDA available: {Ula.IsAvailable(UlaBackend.Cuda)}");
 
 ---
 
+## Additional Documentation
+
+- **[DMD_GUIDE.md](DMD_GUIDE.md)** - Detailed DMD application guide for CMP/EPD analysis, including:
+  - Wafer type conditions and λ selection
+  - Slurry type and aging considerations
+  - Head wear detection
+  - Slurry+DI ratio effects
+  - **Eddy current sensor drift compensation** (thermal drift, real-time compensation, calibration scheduling)
+  - Windowed and multi-scale DMD techniques
+  - Endpoint detection using DMD
+
+---
+
 ## Support
 
 For issues and feature requests, please refer to the project repository.
+
+---
+
+**[한글 버전 문서 (Korean Version)](CSHARP_GUIDE_KO.md)**

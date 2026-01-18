@@ -175,4 +175,36 @@ internal static class NativeLib
 
     [DllImport(LibName)]
     public static extern int ula_cuda_available();
+
+    // ========== DMD (Dynamic Mode Decomposition) ==========
+
+    [DllImport(LibName)]
+    public static extern int ula_dmd(
+        IntPtr snapshots, nuint n, nuint m,
+        double lambda, nuint rank,
+        ref DmdResultFFI result);
+
+    [DllImport(LibName)]
+    public static extern int ula_dmd_svd(
+        IntPtr snapshots, nuint n, nuint m,
+        nuint rank, double lambda,
+        ref DmdResultFFI result);
+
+    [DllImport(LibName)]
+    public static extern void ula_dmd_free(ref DmdResultFFI result);
+}
+
+/// <summary>
+/// FFI structure for DMD results
+/// </summary>
+[StructLayout(LayoutKind.Sequential)]
+internal struct DmdResultFFI
+{
+    public IntPtr EigenvaluesReal;
+    public IntPtr EigenvaluesImag;
+    public IntPtr Modes;
+    public IntPtr AMatrix;
+    public nuint NumModes;
+    public nuint NumState;
+    public int ErrorCode;
 }
