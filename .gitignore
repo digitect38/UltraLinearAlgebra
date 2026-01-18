@@ -1,0 +1,45 @@
+# Rust
+ula_impl/target/
+
+# .NET
+**/bin/
+**/obj/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Visual Studio
+.vs/
+*.rsuser
+
+# VS Code
+.vscode/
+
+# JetBrains Rider
+.idea/
+*.sln.iml
+
+# Build outputs
+publish/
+
+# Native libraries (build artifacts)
+csharp_app/*.dll
+cs_ula_practice/*.dll
+ULA.CSharp/native/*.dll
+ULA.Setup/Resources/lib/*.dll
+ULA.Setup/Resources/native/*.dll
+
+# Temp files
+*.tmp
+tmp*
+*.log
+*.cache
+nul
+
+# Claude Code
+.claude/
+
+# OS files
+.DS_Store
+Thumbs.db

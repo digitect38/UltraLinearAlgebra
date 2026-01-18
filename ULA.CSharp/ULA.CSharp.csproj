@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+
+    <!-- Package Info -->
+    <PackageId>ULA.CSharp</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>ULA Team</Authors>
+    <Description>Ultra Linear Algebra - High-performance linear algebra library with Rust backend</Description>
+    <PackageTags>linear-algebra;matrix;math;rust;cuda;mkl</PackageTags>
+
+    <!-- Include native DLL in package -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <!-- Include native libraries -->
+  <ItemGroup>
+    <None Include="native\**\*" Pack="true" PackagePath="native" CopyToOutputDirectory="PreserveNewest" />
+    <ContentWithTargetPath Include="native\ula.dll" TargetPath="ula.dll" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

@@ -1,0 +1,36 @@
+[package]
+name = "ula"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra Linear Algebra - High-performance linear algebra library"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+mkl = ["dep:intel-mkl-src", "dep:cblas", "dep:lapack"]
+cuda = ["dep:cudarc"]
+
+[dependencies]
+faer = "0.19"
+
+# MKL backend (optional)
+intel-mkl-src = { version = "0.8", features = ["mkl-dynamic-lp64-iomp"], optional = true }
+cblas = { version = "0.4", optional = true }
+lapack = { version = "0.19", optional = true }
+
+# CUDA backend (optional)
+# Note: cudarc 0.18 requires CUDA toolkit. cusolver feature enables GPU-accelerated SVD.
+cudarc = { version = "0.18", optional = true, features = ["cuda-12060", "cusolver"] }
+
+[dev-dependencies]
+# No extra dev dependencies needed - faer provides what we need
+
+[[example]]
+name = "benchmark"
+path = "examples/benchmark.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
